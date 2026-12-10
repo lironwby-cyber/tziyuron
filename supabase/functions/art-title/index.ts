@@ -20,6 +20,7 @@ const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_SMALL_PICTURE = 40_000; // base64 characters; the task's wake text is limited to 64 KB
 const FREE_ETA_SECONDS = 60;
 const WAKE_AGAIN_MS = 4 * 60e3; // a woken run usually starts within a minute or two
+const RUN_SHARE = 3; // drawings one woken run is counted on to take from a batch
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'] as const;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -129,7 +130,9 @@ Deno.serve(async (req) => {
     const put = await inbox.from('art_task_inbox')
       .insert({ kind: onlyMotions ? 'motions' : 'title', memory_id: memory.id, payload: picture }).select('id').single();
     if (put.error || !put.data) return json({ title: null, reason: 'inbox' });
-    if (!waiting.error && (waiting.count ?? 0) > 0) {
+    // Every RUN_SHARE-th waiting request still wakes one more run, so that a big batch is shared by a few
+    // runs working side by side (each drawing takes a run a few minutes) instead of one long queue.
+    if (!waiting.error && (waiting.count ?? 0) % RUN_SHARE !== 0) {
       console.log('art-title: joined a run already woken');
       return json({ queued: true, eta_seconds: FREE_ETA_SECONDS });
     }
