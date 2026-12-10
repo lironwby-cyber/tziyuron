@@ -19,6 +19,7 @@ const MODEL = Deno.env.get('ART_TITLE_MODEL') ?? 'claude-haiku-5-5';
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_SMALL_PICTURE = 40_000; // base64 characters; the task's wake text is limited to 64 KB
 const FREE_ETA_SECONDS = 60;
+const WAKE_AGAIN_MS = 4 * 60e3; // a woken run usually starts within a minute or two
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'] as const;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -115,12 +116,23 @@ Deno.serve(async (req) => {
     // Only the server can write the inbox (the caller was already checked above: the memory is theirs to read).
     const inbox = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } });
     // Requests the task already took, or that waited too long, are cleared here (the task itself only marks
-    // a request as taken, so that its runs never need a delete).
+    // a request as taken, so that its runs never need a delete). One run now names every drawing waiting in
+    // the inbox, so a request may wait a while behind others: only a request untouched for an hour is dropped.
     await inbox.from('art_task_inbox').delete()
-      .or(`created_at.lt.${new Date(Date.now() - 5 * 60e3).toISOString()},taken_at.lt.${new Date(Date.now() - 2 * 60e3).toISOString()}`);
+      .or(`created_at.lt.${new Date(Date.now() - 60 * 60e3).toISOString()},taken_at.lt.${new Date(Date.now() - 2 * 60e3).toISOString()}`);
+    // A run that was already woken and has not started yet will take this request too (it keeps taking requests
+    // until the inbox is empty), so a batch of uploads wakes one run instead of one run per drawing. When the
+    // waiting requests are older than WAKE_AGAIN_MS the run that was woken for them seems lost: wake another.
+    const waiting = await inbox.from('art_task_inbox').select('id', { count: 'exact', head: true })
+      .in('kind', ['title', 'motions']).is('taken_at', null)
+      .gt('created_at', new Date(Date.now() - WAKE_AGAIN_MS).toISOString());
     const put = await inbox.from('art_task_inbox')
       .insert({ kind: onlyMotions ? 'motions' : 'title', memory_id: memory.id, payload: picture }).select('id').single();
     if (put.error || !put.data) return json({ title: null, reason: 'inbox' });
+    if (!waiting.error && (waiting.count ?? 0) > 0) {
+      console.log('art-title: joined a run already woken');
+      return json({ queued: true, eta_seconds: FREE_ETA_SECONDS });
+    }
     const res = await fetch(`https://api.anthropic.com/v1/claude_code/routines/${routine}/fire`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'experimental-cc-routine-2026-04-01', 'Content-Type': 'application/json' },
